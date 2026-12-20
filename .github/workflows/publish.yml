@@ -1,0 +1,80 @@
+name: Publish signed Android beta
+on:
+  push:
+    branches: ['incoming/v*-beta.*']
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    outputs:
+      version: ${{ steps.apk.outputs.version }}
+      digest: ${{ steps.apk.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Verify Android package, signing identity, version and checksum
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#incoming/v}"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-beta\.[0-9]+$ ]]
+          apk=Layerplay-Beta.apk
+          test -f "$apk" && test ! -L "$apk"
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)
+          "$tools/apksigner" verify --print-certs "$apk" > "$RUNNER_TEMP/signers"
+          test "$(grep -c 'certificate SHA-256 digest:' "$RUNNER_TEMP/signers")" = 1
+          grep -F 'certificate SHA-256 digest: b1933abcc9cda6c9b2b503eeb8313479a4de48195a8022c7c4c85d66bb115f91' "$RUNNER_TEMP/signers"
+          "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/badging"
+          grep -F "package: name='app.layerplay.looper.beta'" "$RUNNER_TEMP/badging" | grep -F "versionName='$version'"
+          digest=$(sha256sum "$apk" | cut -d' ' -f1)
+          test "$digest" = "$(cat SHA256.txt)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+  publish:
+    needs: verify
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+      DIGEST: ${{ needs.verify.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Publish the verified APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$DIGEST" = "$(sha256sum Layerplay-Beta.apk | cut -d' ' -f1)"
+          tag="v$VERSION"
+          notes="$RUNNER_TEMP/notes.md"
+          if [[ "$VERSION" == "0.1.0-beta.3" ]]; then
+            echo "Beta 3 adds a public update feed. Install this build once to get future updates from inside Layerplay without a GitHub account." > "$notes"
+          else
+            echo "A new signed Android beta is available. See the installation guide for update instructions." > "$notes"
+          fi
+          {
+            echo
+            echo "Download **Layerplay-Beta.apk** under Assets and open it on your Android phone. Choose **Update** over an installed beta to keep your local projects."
+            echo
+            echo "[Installation guide](https://github.com/robertjbass/Layerplay-Releases#install-or-update)"
+            echo
+            echo "APK SHA-256: $DIGEST"
+          } >> "$notes"
+          # Tag the public guide, keeping the temporary APK out of the source archives.
+          gh release create "$tag" Layerplay-Beta.apk --target main --prerelease \
+            --title "Layerplay $VERSION for Android" --notes-file "$notes"
+          test "$(gh release view "$tag" --json assets --jq '.assets[0].digest')" = "sha256:$DIGEST"
+      - name: Retire this temporary upload after verification
+        run: |
+          test "$GITHUB_REF_NAME" = "incoming/v$VERSION"
+          test "$(git ls-remote origin "$GITHUB_REF" | cut -f1)" = "$GITHUB_SHA"
+          git push origin --delete "$GITHUB_REF_NAME"
